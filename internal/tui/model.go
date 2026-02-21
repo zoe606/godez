@@ -3,6 +3,8 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -20,6 +22,7 @@ const (
 	modeNormal mode = iota
 	modeSearch
 	modeConfirm
+	modeForceConfirm
 )
 
 type Model struct {
@@ -31,6 +34,7 @@ type Model struct {
 	searchInput textinput.Model
 	message     string
 	err         string
+	killPID     int
 	width       int
 	height      int
 }
@@ -97,6 +101,8 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch m.mode {
 	case modeConfirm:
 		return m.handleConfirmKey(msg)
+	case modeForceConfirm:
+		return m.handleForceConfirmKey(msg)
 	case modeSearch:
 		return m.handleSearchKey(msg)
 	default:
@@ -155,17 +161,52 @@ func (m *Model) handleSearchKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (m *Model) handleConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if isConfirmYes(msg) {
+		if m.cursor >= len(m.flatRows) {
+			m.mode = modeNormal
+			return m, nil
+		}
 		entry := m.flatRows[m.cursor]
 		err := process.Kill(entry.PID, process.FindOSProcess)
 		if err != nil {
 			m.err = fmt.Sprintf("kill %d: %s (try sudo)", entry.PID, err)
+			m.mode = modeNormal
+			return m, doScan
+		}
+		// Wait 2 seconds, check if process is still alive
+		time.Sleep(2 * time.Second)
+		proc, findErr := process.FindOSProcess(entry.PID)
+		if findErr == nil {
+			// Check if process is still alive by sending signal 0
+			if err := proc.Signal(syscall.Signal(0)); err == nil {
+				// Process still alive, offer force kill
+				m.killPID = entry.PID
+				m.mode = modeForceConfirm
+				m.err = fmt.Sprintf("process %d didn't terminate after SIGTERM", entry.PID)
+				return m, nil
+			}
+		}
+		m.message = fmt.Sprintf("killed %d (%s) on port %d", entry.PID, entry.Command, entry.Port)
+		m.mode = modeNormal
+		return m, doScan
+	}
+	m.mode = modeNormal
+	return m, nil
+}
+
+func (m *Model) handleForceConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if isConfirmYes(msg) {
+		err := process.ForceKill(m.killPID, process.FindOSProcess)
+		if err != nil {
+			m.err = fmt.Sprintf("force kill %d: %s (try sudo)", m.killPID, err)
 		} else {
-			m.message = fmt.Sprintf("killed %d (%s) on port %d", entry.PID, entry.Command, entry.Port)
+			m.message = fmt.Sprintf("force killed %d (SIGKILL)", m.killPID)
+			m.err = ""
 		}
 		m.mode = modeNormal
 		return m, doScan
 	}
 	m.mode = modeNormal
+	m.err = ""
 	return m, nil
 }
 
@@ -258,11 +299,18 @@ func (m Model) View() string {
 	}
 
 	// Confirmation prompt
-	if m.mode == modeConfirm && len(m.flatRows) > 0 {
+	if m.mode == modeConfirm && m.cursor < len(m.flatRows) {
 		entry := m.flatRows[m.cursor]
 		prompt := fmt.Sprintf("  Kill process %d (%s) on port %d? [y/N] ",
 			entry.PID, truncate(entry.Command, 20), entry.Port)
 		b.WriteString(confirmStyle.Render(prompt))
+		b.WriteString("\n")
+	}
+
+	// Force kill confirmation
+	if m.mode == modeForceConfirm {
+		prompt := fmt.Sprintf("  Force kill (SIGKILL) process %d? [y/N] ", m.killPID)
+		b.WriteString(errorStyle.Render(prompt))
 		b.WriteString("\n")
 	}
 
@@ -272,7 +320,7 @@ func (m Model) View() string {
 	switch m.mode {
 	case modeSearch:
 		footer = "  [enter] apply  [esc] clear"
-	case modeConfirm:
+	case modeConfirm, modeForceConfirm:
 		footer = "  [y] confirm  [n/esc] cancel"
 	default:
 		footer = "  [/] search  [x/enter] kill  [r] refresh  [q] quit"
